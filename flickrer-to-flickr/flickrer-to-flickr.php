@@ -1,0 +1,933 @@
+<?php
+/**
+ * Plugin Name: Flickrer To Flickr
+ * Description: Sends WordPress posts to Flickr using the first post image, stripped content as caption, and EXIF-based image tags.
+ * Version: 0.1.0
+ * Author: Flickrer
+ * License: GPL-2.0-or-later
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+class Flickrer_To_Flickr {
+    const OPTION_KEY = 'flickrer_to_flickr_settings';
+    const NONCE_ACTION_SEND = 'flickrer_send_to_flickr';
+    const META_LAST_UPLOAD_ID = '_flickrer_last_flickr_photo_id';
+    const META_LAST_UPLOAD_TIME = '_flickrer_last_flickr_upload_gmt';
+    const TRANSIENT_REQUEST_TOKEN = 'flickrer_flickr_request_token_';
+    const TRANSIENT_REQUEST_TOKEN_BY_TOKEN = 'flickrer_flickr_request_token_by_token_';
+
+    public function __construct() {
+        add_action('admin_menu', array($this, 'register_settings_page'));
+        add_action('admin_init', array($this, 'register_settings'));
+
+        add_action('add_meta_boxes', array($this, 'add_flickr_metabox'));
+        add_action('admin_post_flickrer_send_to_flickr', array($this, 'handle_manual_send'));
+        add_action('admin_notices', array($this, 'render_admin_notice'));
+
+        add_action('transition_post_status', array($this, 'handle_status_transition'), 10, 3);
+
+        add_action('admin_post_flickrer_flickr_connect', array($this, 'handle_flickr_connect'));
+        add_action('admin_post_flickrer_flickr_disconnect', array($this, 'handle_flickr_disconnect'));
+        add_action('admin_post_flickrer_flickr_callback', array($this, 'handle_flickr_callback'));
+        add_action('admin_post_nopriv_flickrer_flickr_callback', array($this, 'handle_flickr_callback'));
+    }
+
+    public function register_settings_page() {
+        add_options_page(
+            'Flickrer to Flickr',
+            'Flickrer to Flickr',
+            'manage_options',
+            'flickrer-to-flickr',
+            array($this, 'render_settings_page')
+        );
+    }
+
+    public function register_settings() {
+        register_setting(
+            'flickrer_to_flickr_group',
+            self::OPTION_KEY,
+            array($this, 'sanitize_settings')
+        );
+
+        add_settings_section(
+            'flickrer_to_flickr_api_section',
+            'Flickr API Credentials',
+            function () {
+                echo '<p>Enter your Flickr API key/secret, then connect your account.</p>';
+            },
+            'flickrer-to-flickr'
+        );
+
+        $text_fields = array(
+            'api_key' => 'API Key',
+            'api_secret' => 'API Secret',
+            'default_tags' => 'Default Tags (space-separated)',
+        );
+
+        foreach ($text_fields as $key => $label) {
+            add_settings_field(
+                'flickrer_' . $key,
+                $label,
+                array($this, 'render_text_field'),
+                'flickrer-to-flickr',
+                'flickrer_to_flickr_api_section',
+                array('key' => $key)
+            );
+        }
+
+        $visibility_fields = array(
+            'is_public' => array(
+                'label' => 'Public Upload',
+                'help' => 'Visible to everyone on Flickr.',
+            ),
+            'is_friend' => array(
+                'label' => 'Friend Visibility',
+                'help' => 'Visible to your Flickr friends.',
+            ),
+            'is_family' => array(
+                'label' => 'Family Visibility',
+                'help' => 'Visible to your Flickr family contacts.',
+            ),
+        );
+
+        foreach ($visibility_fields as $key => $field) {
+            add_settings_field(
+                'flickrer_' . $key,
+                $field['label'],
+                array($this, 'render_checkbox_field'),
+                'flickrer-to-flickr',
+                'flickrer_to_flickr_api_section',
+                array(
+                    'key' => $key,
+                    'help' => $field['help'],
+                )
+            );
+        }
+    }
+
+    public function sanitize_settings($input) {
+        $existing = $this->get_settings();
+
+        $clean = array(
+            'api_key' => isset($input['api_key']) ? sanitize_text_field($input['api_key']) : '',
+            'api_secret' => isset($input['api_secret']) ? sanitize_text_field($input['api_secret']) : '',
+            'default_tags' => isset($input['default_tags']) ? sanitize_text_field($input['default_tags']) : '',
+            'is_public' => isset($input['is_public']) ? (int) (bool) $input['is_public'] : 0,
+            'is_friend' => isset($input['is_friend']) ? (int) (bool) $input['is_friend'] : 0,
+            'is_family' => isset($input['is_family']) ? (int) (bool) $input['is_family'] : 0,
+            // Allow internal update_option() calls to persist token fields while
+            // preserving existing values when these fields are absent from settings form POST.
+            'oauth_token' => isset($input['oauth_token']) ? sanitize_text_field($input['oauth_token']) : (isset($existing['oauth_token']) ? $existing['oauth_token'] : ''),
+            'oauth_token_secret' => isset($input['oauth_token_secret']) ? sanitize_text_field($input['oauth_token_secret']) : (isset($existing['oauth_token_secret']) ? $existing['oauth_token_secret'] : ''),
+            'user_nsid' => isset($input['user_nsid']) ? sanitize_text_field($input['user_nsid']) : (isset($existing['user_nsid']) ? $existing['user_nsid'] : ''),
+            'username' => isset($input['username']) ? sanitize_text_field($input['username']) : (isset($existing['username']) ? $existing['username'] : ''),
+            'request_token' => isset($input['request_token']) ? sanitize_text_field($input['request_token']) : (isset($existing['request_token']) ? $existing['request_token'] : ''),
+            'request_token_secret' => isset($input['request_token_secret']) ? sanitize_text_field($input['request_token_secret']) : (isset($existing['request_token_secret']) ? $existing['request_token_secret'] : ''),
+        );
+
+        return $clean;
+    }
+
+    public function render_text_field($args) {
+        $settings = $this->get_settings();
+        $key = $args['key'];
+        $value = isset($settings[$key]) ? $settings[$key] : '';
+
+        printf(
+            '<input type="text" class="regular-text" name="%1$s[%2$s]" value="%3$s" />',
+            esc_attr(self::OPTION_KEY),
+            esc_attr($key),
+            esc_attr($value)
+        );
+    }
+
+    public function render_checkbox_field($args) {
+        $settings = $this->get_settings();
+        $key = $args['key'];
+        $value = !empty($settings[$key]) ? 1 : 0;
+        $help = isset($args['help']) ? $args['help'] : '';
+
+        printf(
+            '<label><input type="checkbox" name="%1$s[%2$s]" value="1" %3$s /> Enable</label>',
+            esc_attr(self::OPTION_KEY),
+            esc_attr($key),
+            checked($value, 1, false)
+        );
+
+        if ($help !== '') {
+            echo '<p class="description">' . esc_html($help) . '</p>';
+        }
+    }
+
+    public function render_settings_page() {
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+
+        $settings = $this->get_settings();
+        $has_access = !empty($settings['oauth_token']) && !empty($settings['oauth_token_secret']);
+        ?>
+        <div class="wrap">
+            <h1>Flickrer to Flickr</h1>
+            <form action="options.php" method="post">
+                <?php
+                settings_fields('flickrer_to_flickr_group');
+                do_settings_sections('flickrer-to-flickr');
+                submit_button('Save Settings');
+                ?>
+            </form>
+
+            <hr />
+            <h2>Flickr Account Connection</h2>
+            <?php if ($has_access) : ?>
+                <p>
+                    Connected as
+                    <strong><?php echo esc_html(!empty($settings['username']) ? $settings['username'] : $settings['user_nsid']); ?></strong>
+                </p>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                    <input type="hidden" name="action" value="flickrer_flickr_disconnect" />
+                    <?php wp_nonce_field('flickrer_flickr_disconnect'); ?>
+                    <?php submit_button('Disconnect Flickr Account', 'delete'); ?>
+                </form>
+            <?php else : ?>
+                <p>Connect your Flickr account to allow uploads.</p>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                    <input type="hidden" name="action" value="flickrer_flickr_connect" />
+                    <?php wp_nonce_field('flickrer_flickr_connect'); ?>
+                    <?php submit_button('Connect Flickr Account', 'primary'); ?>
+                </form>
+            <?php endif; ?>
+
+            <p>
+                After connecting, this plugin auto-uploads when a post transitions from non-published to published.
+                You can also manually send a post from the post editor.
+            </p>
+        </div>
+        <?php
+    }
+
+    public function add_flickr_metabox() {
+        add_meta_box(
+            'flickrer_to_flickr_box',
+            'Flickr',
+            array($this, 'render_flickr_metabox'),
+            'post',
+            'side',
+            'default'
+        );
+    }
+
+    public function render_flickr_metabox($post) {
+        if (!current_user_can('edit_post', $post->ID)) {
+            return;
+        }
+
+        $last_id = get_post_meta($post->ID, self::META_LAST_UPLOAD_ID, true);
+        $last_time = get_post_meta($post->ID, self::META_LAST_UPLOAD_TIME, true);
+        $settings = $this->get_settings();
+        $missing = $this->get_missing_flickr_config($settings);
+
+        echo '<p>Manually send this post to Flickr for testing or one-off posting.</p>';
+
+        if (!empty($missing)) {
+            echo '<p><strong>Setup required:</strong> Complete Flickr settings before sending.</p>';
+            echo '<p><a href="' . esc_url(admin_url('options-general.php?page=flickrer-to-flickr')) . '">Open Flickrer to Flickr settings</a></p>';
+        }
+
+        if (!empty($last_id)) {
+            echo '<p><strong>Last Flickr Photo ID:</strong> ' . esc_html($last_id) . '</p>';
+        }
+
+        if (!empty($last_time)) {
+            echo '<p><strong>Last Upload (GMT):</strong> ' . esc_html($last_time) . '</p>';
+        }
+
+        echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+        echo '<input type="hidden" name="action" value="flickrer_send_to_flickr" />';
+        echo '<input type="hidden" name="post_id" value="' . (int) $post->ID . '" />';
+        wp_nonce_field(self::NONCE_ACTION_SEND . '_' . (int) $post->ID);
+        echo '<p><button type="submit" class="button button-primary">Send to Flickr</button></p>';
+        echo '</form>';
+    }
+
+    public function handle_manual_send() {
+        $post_id = 0;
+
+        if (isset($_POST['post_id'])) {
+            $post_id = absint(wp_unslash($_POST['post_id']));
+        } elseif (isset($_GET['post_id'])) {
+            $post_id = absint(wp_unslash($_GET['post_id']));
+        }
+
+        if (!$post_id || !current_user_can('edit_post', $post_id)) {
+            wp_die('Insufficient permissions.');
+        }
+
+        if (!check_admin_referer(self::NONCE_ACTION_SEND . '_' . $post_id)) {
+            wp_die('Invalid request.');
+        }
+
+        $result = $this->send_post_to_flickr($post_id, true);
+
+        if (is_wp_error($result)) {
+            $this->set_admin_notice('error', $result->get_error_message());
+        } else {
+            $this->set_admin_notice('success', 'Sent to Flickr successfully. Flickr photo ID: ' . $result);
+        }
+
+        $edit_link = get_edit_post_link($post_id, 'url');
+        if (!$edit_link) {
+            $edit_link = admin_url('post.php?post=' . $post_id . '&action=edit');
+        }
+
+        wp_safe_redirect($edit_link);
+        exit;
+    }
+
+    public function handle_status_transition($new_status, $old_status, $post) {
+        if (!($post instanceof WP_Post)) {
+            return;
+        }
+
+        if ($post->post_type !== 'post') {
+            return;
+        }
+
+        if (wp_is_post_revision($post->ID) || wp_is_post_autosave($post->ID)) {
+            return;
+        }
+
+        if ($new_status === 'publish' && $old_status !== 'publish') {
+            $this->send_post_to_flickr($post->ID, false);
+        }
+    }
+
+    public function handle_flickr_connect() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Insufficient permissions.');
+        }
+
+        check_admin_referer('flickrer_flickr_connect');
+
+        $settings = $this->get_settings();
+        if (empty($settings['api_key']) || empty($settings['api_secret'])) {
+            $this->set_admin_notice('error', 'Save API Key and API Secret before connecting Flickr.');
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        $callback = admin_url('admin-post.php?action=flickrer_flickr_callback');
+        $params = array(
+            'oauth_callback' => $callback,
+        );
+
+        $response = $this->flickr_oauth_request('https://www.flickr.com/services/oauth/request_token', 'GET', $params, '', '');
+        if (is_wp_error($response)) {
+            $this->set_admin_notice('error', 'Flickr connect failed: ' . $response->get_error_message());
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        parse_str($response, $token_data);
+
+        if (empty($token_data['oauth_token']) || empty($token_data['oauth_token_secret'])) {
+            $this->set_admin_notice('error', 'Unexpected Flickr request token response.');
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        $settings['request_token'] = sanitize_text_field($token_data['oauth_token']);
+        $settings['request_token_secret'] = sanitize_text_field($token_data['oauth_token_secret']);
+        update_option(self::OPTION_KEY, $settings);
+
+        set_transient(
+            self::TRANSIENT_REQUEST_TOKEN . get_current_user_id(),
+            array(
+                'oauth_token' => $settings['request_token'],
+                'oauth_token_secret' => $settings['request_token_secret'],
+            ),
+            15 * MINUTE_IN_SECONDS
+        );
+
+        set_transient(
+            self::TRANSIENT_REQUEST_TOKEN_BY_TOKEN . $settings['request_token'],
+            array(
+                'oauth_token' => $settings['request_token'],
+                'oauth_token_secret' => $settings['request_token_secret'],
+            ),
+            15 * MINUTE_IN_SECONDS
+        );
+
+        $auth_url = add_query_arg(
+            array(
+                'oauth_token' => $settings['request_token'],
+                'perms' => 'write',
+            ),
+            'https://www.flickr.com/services/oauth/authorize'
+        );
+
+        wp_redirect(esc_url_raw($auth_url));
+        exit;
+    }
+
+    public function handle_flickr_callback() {
+        $oauth_problem = isset($_GET['oauth_problem']) ? sanitize_text_field(wp_unslash($_GET['oauth_problem'])) : '';
+        if (!empty($oauth_problem)) {
+            $this->set_admin_notice('error', 'Flickr authorization failed: ' . $oauth_problem);
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        $oauth_token = isset($_GET['oauth_token']) ? sanitize_text_field(wp_unslash($_GET['oauth_token'])) : '';
+        $oauth_verifier = isset($_GET['oauth_verifier']) ? sanitize_text_field(wp_unslash($_GET['oauth_verifier'])) : '';
+
+        $settings = $this->get_settings();
+        $backup_by_user = null;
+        if (is_user_logged_in()) {
+            $backup_by_user = get_transient(self::TRANSIENT_REQUEST_TOKEN . get_current_user_id());
+        }
+
+        $backup_by_token = null;
+        if (!empty($oauth_token)) {
+            $backup_by_token = get_transient(self::TRANSIENT_REQUEST_TOKEN_BY_TOKEN . $oauth_token);
+        }
+
+        $request_token_secret = isset($settings['request_token_secret']) ? $settings['request_token_secret'] : '';
+
+        if (empty($request_token_secret) && is_array($backup_by_token) && !empty($backup_by_token['oauth_token_secret'])) {
+            $request_token_secret = $backup_by_token['oauth_token_secret'];
+        }
+
+        if (empty($request_token_secret) && is_array($backup_by_user) && !empty($backup_by_user['oauth_token_secret'])) {
+            if (empty($oauth_token) || (isset($backup_by_user['oauth_token']) && $backup_by_user['oauth_token'] === $oauth_token)) {
+                $request_token_secret = $backup_by_user['oauth_token_secret'];
+            }
+        }
+
+        if (empty($oauth_token) || empty($oauth_verifier) || empty($request_token_secret)) {
+            $details = array();
+            if (empty($oauth_token)) {
+                $details[] = 'oauth_token';
+            }
+            if (empty($oauth_verifier)) {
+                $details[] = 'oauth_verifier';
+            }
+            if (empty($request_token_secret)) {
+                $details[] = 'request token secret';
+            }
+
+            $this->set_admin_notice('error', 'Invalid Flickr callback response. Missing: ' . implode(', ', $details));
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        $params = array('oauth_verifier' => $oauth_verifier);
+        $response = $this->flickr_oauth_request(
+            'https://www.flickr.com/services/oauth/access_token',
+            'GET',
+            $params,
+            $oauth_token,
+            $request_token_secret
+        );
+
+        if (is_wp_error($response)) {
+            $this->set_admin_notice('error', 'Flickr access token exchange failed: ' . $response->get_error_message());
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        parse_str($response, $access_data);
+
+        if (empty($access_data['oauth_token']) || empty($access_data['oauth_token_secret'])) {
+            $this->set_admin_notice('error', 'Unexpected Flickr access token response.');
+            wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+            exit;
+        }
+
+        $settings['oauth_token'] = sanitize_text_field($access_data['oauth_token']);
+        $settings['oauth_token_secret'] = sanitize_text_field($access_data['oauth_token_secret']);
+        $settings['user_nsid'] = isset($access_data['user_nsid']) ? sanitize_text_field($access_data['user_nsid']) : '';
+        $settings['username'] = isset($access_data['username']) ? sanitize_text_field($access_data['username']) : '';
+        $settings['request_token'] = '';
+        $settings['request_token_secret'] = '';
+
+        update_option(self::OPTION_KEY, $settings);
+        if (is_user_logged_in()) {
+            delete_transient(self::TRANSIENT_REQUEST_TOKEN . get_current_user_id());
+        }
+        if (!empty($oauth_token)) {
+            delete_transient(self::TRANSIENT_REQUEST_TOKEN_BY_TOKEN . $oauth_token);
+        }
+
+        $this->set_admin_notice('success', 'Flickr account connected.');
+        wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+        exit;
+    }
+
+    public function handle_flickr_disconnect() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Insufficient permissions.');
+        }
+
+        check_admin_referer('flickrer_flickr_disconnect');
+
+        $settings = $this->get_settings();
+        $settings['oauth_token'] = '';
+        $settings['oauth_token_secret'] = '';
+        $settings['user_nsid'] = '';
+        $settings['username'] = '';
+        $settings['request_token'] = '';
+        $settings['request_token_secret'] = '';
+
+        update_option(self::OPTION_KEY, $settings);
+        if (is_user_logged_in()) {
+            delete_transient(self::TRANSIENT_REQUEST_TOKEN . get_current_user_id());
+        }
+
+        $this->set_admin_notice('success', 'Flickr account disconnected.');
+        wp_safe_redirect(admin_url('options-general.php?page=flickrer-to-flickr'));
+        exit;
+    }
+
+    private function send_post_to_flickr($post_id, $is_manual) {
+        $post = get_post($post_id);
+        if (!$post || $post->post_type !== 'post') {
+            return new WP_Error('invalid_post', 'Only standard posts can be sent to Flickr.');
+        }
+
+        $settings = $this->get_settings();
+        $missing = $this->get_missing_flickr_config($settings);
+        if (!empty($missing)) {
+            $labels = array(
+                'api_key' => 'API Key',
+                'api_secret' => 'API Secret',
+                'oauth_token' => 'Connected Flickr account token',
+                'oauth_token_secret' => 'Connected Flickr account token secret',
+            );
+
+            $missing_labels = array();
+            foreach ($missing as $key) {
+                $missing_labels[] = isset($labels[$key]) ? $labels[$key] : $key;
+            }
+
+            $settings_url = admin_url('options-general.php?page=flickrer-to-flickr');
+            $message = sprintf(
+                'Flickr is not fully configured. Missing: %1$s. Complete setup in Settings -> Flickrer to Flickr: %2$s',
+                implode(', ', $missing_labels),
+                $settings_url
+            );
+
+            return new WP_Error('missing_credentials', $message);
+        }
+
+        $image_data = $this->resolve_first_image($post);
+        if (is_wp_error($image_data)) {
+            return $image_data;
+        }
+
+        $caption = $this->build_caption($post);
+        $title = $post->post_title;
+
+        $tags = array();
+
+        if (!empty($settings['default_tags'])) {
+            $tags = array_merge($tags, preg_split('/\s+/', trim($settings['default_tags'])));
+        }
+
+        $exif_tags = $this->extract_exif_tags($image_data['path']);
+        $tags = array_merge($tags, $exif_tags);
+        $tags = $this->normalize_tags($tags);
+
+        $upload_params = array(
+            'title' => $title,
+            'description' => $caption,
+            'tags' => implode(' ', $tags),
+            'is_public' => isset($settings['is_public']) ? (int) $settings['is_public'] : 0,
+            'is_friend' => isset($settings['is_friend']) ? (int) $settings['is_friend'] : 0,
+            'is_family' => isset($settings['is_family']) ? (int) $settings['is_family'] : 0,
+            'hidden' => 1,
+        );
+
+        $upload_result = $this->flickr_upload_photo(
+            $image_data['path'],
+            $upload_params,
+            $settings['api_key'],
+            $settings['api_secret'],
+            $settings['oauth_token'],
+            $settings['oauth_token_secret']
+        );
+
+        if (!empty($image_data['temp']) && file_exists($image_data['path'])) {
+            @unlink($image_data['path']);
+        }
+
+        if (is_wp_error($upload_result)) {
+            if ($is_manual) {
+                return $upload_result;
+            }
+
+            error_log('Flickrer to Flickr upload failed for post ' . $post_id . ': ' . $upload_result->get_error_message());
+            return $upload_result;
+        }
+
+        update_post_meta($post_id, self::META_LAST_UPLOAD_ID, $upload_result);
+        update_post_meta($post_id, self::META_LAST_UPLOAD_TIME, gmdate('Y-m-d H:i:s'));
+
+        return $upload_result;
+    }
+
+    private function build_caption($post) {
+        $content = wp_strip_all_tags($post->post_content, true);
+        $content = trim(preg_replace('/\s+/', ' ', $content));
+        return mb_substr($content, 0, 5000);
+    }
+
+    private function resolve_first_image($post) {
+        $content = $post->post_content;
+
+        if (preg_match('/<img[^>]+src=["\']([^"\']+)["\']/i', $content, $m)) {
+            $src = $m[1];
+            $resolved = $this->resolve_image_src_to_path($src);
+            if (!is_wp_error($resolved)) {
+                return $resolved;
+            }
+        }
+
+        $thumb_id = get_post_thumbnail_id($post->ID);
+        if ($thumb_id) {
+            $path = get_attached_file($thumb_id);
+            if ($path && file_exists($path)) {
+                return array('path' => $path, 'temp' => false);
+            }
+        }
+
+        return new WP_Error('no_image', 'No usable image was found. Add an image to the post content or set a featured image.');
+    }
+
+    private function resolve_image_src_to_path($src) {
+        $attachment_id = attachment_url_to_postid($src);
+        if ($attachment_id) {
+            $path = get_attached_file($attachment_id);
+            if ($path && file_exists($path)) {
+                return array('path' => $path, 'temp' => false);
+            }
+        }
+
+        if (filter_var($src, FILTER_VALIDATE_URL)) {
+            $tmp = download_url($src);
+            if (!is_wp_error($tmp) && file_exists($tmp)) {
+                return array('path' => $tmp, 'temp' => true);
+            }
+        }
+
+        return new WP_Error('image_not_resolved', 'Unable to resolve first image source to a local file.');
+    }
+
+    private function extract_exif_tags($image_path) {
+        $tags = array();
+
+        if (!function_exists('exif_read_data')) {
+            return $tags;
+        }
+
+        $exif = @exif_read_data($image_path, null, true);
+        if (!$exif || !is_array($exif)) {
+            return $tags;
+        }
+
+        $wanted = array(
+            'IFD0' => array('Make', 'Model', 'ImageDescription'),
+            'EXIF' => array('LensModel', 'DateTimeOriginal', 'FNumber', 'ExposureTime', 'FocalLength', 'ISOSpeedRatings'),
+            'GPS' => array('GPSLatitudeRef', 'GPSLongitudeRef'),
+        );
+
+        foreach ($wanted as $section => $keys) {
+            if (empty($exif[$section]) || !is_array($exif[$section])) {
+                continue;
+            }
+
+            foreach ($keys as $key) {
+                if (!isset($exif[$section][$key])) {
+                    continue;
+                }
+
+                $value = $exif[$section][$key];
+
+                if (is_array($value)) {
+                    $value = implode('_', array_map('strval', $value));
+                } else {
+                    $value = (string) $value;
+                }
+
+                $value = trim($value);
+                if ($value === '') {
+                    continue;
+                }
+
+                $parts = preg_split('/[\s,;:\/\\]+/', $value);
+                if (!is_array($parts)) {
+                    continue;
+                }
+
+                foreach ($parts as $part) {
+                    $part = sanitize_title($part);
+                    if ($part !== '') {
+                        $tags[] = $part;
+                    }
+                }
+            }
+        }
+
+        return $tags;
+    }
+
+    private function normalize_tags($tags) {
+        $clean = array();
+
+        foreach ($tags as $tag) {
+            $tag = sanitize_text_field((string) $tag);
+            $tag = strtolower(trim($tag));
+            $tag = preg_replace('/\s+/', '_', $tag);
+            $tag = preg_replace('/[^a-z0-9_\-]/', '', $tag);
+
+            if ($tag === '') {
+                continue;
+            }
+
+            $clean[] = $tag;
+        }
+
+        $clean = array_values(array_unique($clean));
+
+        return array_slice($clean, 0, 20);
+    }
+
+    private function flickr_upload_photo($photo_path, $params, $api_key, $api_secret, $oauth_token, $oauth_token_secret) {
+        if (!function_exists('curl_init')) {
+            return new WP_Error('curl_missing', 'cURL extension is required for Flickr uploads.');
+        }
+
+        if (!file_exists($photo_path)) {
+            return new WP_Error('file_missing', 'Image file does not exist at upload time.');
+        }
+
+        $oauth_params = $this->build_oauth_params($api_key, $oauth_token);
+        $oauth_params['oauth_signature'] = $this->oauth_signature(
+            'POST',
+            'https://up.flickr.com/services/upload/',
+            array_merge($oauth_params, $params),
+            $api_secret,
+            $oauth_token_secret
+        );
+
+        $post_fields = array_merge($params, $oauth_params);
+        $post_fields['photo'] = curl_file_create($photo_path, mime_content_type($photo_path), basename($photo_path));
+
+        $ch = curl_init('https://up.flickr.com/services/upload/');
+
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $post_fields);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+
+        $response = curl_exec($ch);
+        $http_code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curl_err = curl_error($ch);
+
+        curl_close($ch);
+
+        if ($response === false) {
+            return new WP_Error('upload_http', 'Flickr upload transport failure: ' . $curl_err);
+        }
+
+        if ($http_code < 200 || $http_code >= 300) {
+            return new WP_Error('upload_http_status', 'Flickr upload returned HTTP ' . $http_code);
+        }
+
+        $xml = simplexml_load_string($response);
+        if (!$xml) {
+            return new WP_Error('upload_parse', 'Unable to parse Flickr upload response.');
+        }
+
+        if ((string) $xml['stat'] !== 'ok') {
+            $err_msg = isset($xml->err['msg']) ? (string) $xml->err['msg'] : 'Unknown Flickr upload error.';
+            return new WP_Error('upload_failed', $err_msg);
+        }
+
+        $photo_id = (string) $xml->photoid;
+        if ($photo_id === '') {
+            return new WP_Error('upload_missing_photo_id', 'Flickr response did not include a photo ID.');
+        }
+
+        return $photo_id;
+    }
+
+    private function flickr_oauth_request($url, $method, $extra_params, $token, $token_secret) {
+        $settings = $this->get_settings();
+        $api_key = isset($settings['api_key']) ? $settings['api_key'] : '';
+        $api_secret = isset($settings['api_secret']) ? $settings['api_secret'] : '';
+
+        if (empty($api_key) || empty($api_secret)) {
+            return new WP_Error('missing_api', 'Missing Flickr API key/secret.');
+        }
+
+        $oauth = $this->build_oauth_params($api_key, $token);
+        $all = array_merge($oauth, $extra_params);
+
+        $oauth['oauth_signature'] = $this->oauth_signature($method, $url, $all, $api_secret, $token_secret);
+
+        $query = array_merge($extra_params, $oauth);
+
+        $request_url = $url;
+        $encoded_query = $this->build_rfc3986_query($query);
+
+        if (strtoupper($method) === 'GET') {
+            $request_url = $url . '?' . $encoded_query;
+            $response = wp_remote_get($request_url, array(
+                'timeout' => 30,
+                'headers' => array(
+                    'Accept' => '*/*',
+                ),
+            ));
+        } else {
+            $response = wp_remote_post($request_url, array(
+                'timeout' => 30,
+                'headers' => array(
+                    'Content-Type' => 'application/x-www-form-urlencoded',
+                    'Accept' => '*/*',
+                ),
+                'body' => $encoded_query,
+            ));
+        }
+
+        if (is_wp_error($response)) {
+            return $response;
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($response);
+        if ($code < 200 || $code >= 300) {
+            return new WP_Error('oauth_http_status', 'Flickr OAuth endpoint returned HTTP ' . $code);
+        }
+
+        return wp_remote_retrieve_body($response);
+    }
+
+    private function build_rfc3986_query($params) {
+        $pairs = array();
+
+        foreach ($params as $k => $v) {
+            $pairs[] = rawurlencode((string) $k) . '=' . rawurlencode((string) $v);
+        }
+
+        return implode('&', $pairs);
+    }
+
+    private function build_oauth_params($api_key, $token = '') {
+        $params = array(
+            'oauth_consumer_key' => $api_key,
+            'oauth_nonce' => wp_generate_password(24, false, false),
+            'oauth_signature_method' => 'HMAC-SHA1',
+            'oauth_timestamp' => time(),
+            'oauth_version' => '1.0',
+        );
+
+        if (!empty($token)) {
+            $params['oauth_token'] = $token;
+        }
+
+        return $params;
+    }
+
+    private function oauth_signature($method, $url, $params, $consumer_secret, $token_secret = '') {
+        ksort($params);
+
+        $pairs = array();
+        foreach ($params as $k => $v) {
+            $pairs[] = rawurlencode((string) $k) . '=' . rawurlencode((string) $v);
+        }
+
+        $base = strtoupper($method) . '&' . rawurlencode($url) . '&' . rawurlencode(implode('&', $pairs));
+        $key = rawurlencode($consumer_secret) . '&' . rawurlencode($token_secret);
+
+        return base64_encode(hash_hmac('sha1', $base, $key, true));
+    }
+
+    private function get_settings() {
+        $defaults = array(
+            'api_key' => '',
+            'api_secret' => '',
+            'oauth_token' => '',
+            'oauth_token_secret' => '',
+            'user_nsid' => '',
+            'username' => '',
+            'request_token' => '',
+            'request_token_secret' => '',
+            'default_tags' => 'wordpress flickr',
+            'is_public' => 1,
+            'is_friend' => 0,
+            'is_family' => 0,
+        );
+
+        $saved = get_option(self::OPTION_KEY, array());
+
+        if (!is_array($saved)) {
+            $saved = array();
+        }
+
+        return array_merge($defaults, $saved);
+    }
+
+    private function get_missing_flickr_config($settings) {
+        $required = array('api_key', 'api_secret', 'oauth_token', 'oauth_token_secret');
+        $missing = array();
+
+        foreach ($required as $key) {
+            if (empty($settings[$key])) {
+                $missing[] = $key;
+            }
+        }
+
+        return $missing;
+    }
+
+    private function set_admin_notice($type, $message) {
+        if (!is_user_logged_in()) {
+            return;
+        }
+
+        $user_id = get_current_user_id();
+        set_transient('flickrer_notice_' . $user_id, array(
+            'type' => $type,
+            'message' => $message,
+        ), 60);
+    }
+
+    public function render_admin_notice() {
+        if (!is_user_logged_in()) {
+            return;
+        }
+
+        $user_id = get_current_user_id();
+        $notice = get_transient('flickrer_notice_' . $user_id);
+
+        if (!$notice || !is_array($notice)) {
+            return;
+        }
+
+        delete_transient('flickrer_notice_' . $user_id);
+
+        $class = 'notice notice-info';
+        if (!empty($notice['type']) && $notice['type'] === 'error') {
+            $class = 'notice notice-error';
+        } elseif (!empty($notice['type']) && $notice['type'] === 'success') {
+            $class = 'notice notice-success';
+        }
+
+        echo '<div class="' . esc_attr($class) . ' is-dismissible"><p>' . esc_html($notice['message']) . '</p></div>';
+    }
+}
+
+new Flickrer_To_Flickr();
