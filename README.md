@@ -2,6 +2,19 @@
 
 This repository contains a WordPress plugin that sends posts to Flickr.
 
+## Get Flickr API Credentials
+
+You need a Flickr API Key and API Secret before this plugin can connect.
+
+1. Sign in to Flickr with the account you want this plugin to post to.
+2. Open the Flickr App Garden create page: https://www.flickr.com/services/apps/create/
+3. Create a new app (for personal use, choose the non-commercial option).
+4. Fill in the app name and description, then submit.
+5. After the app is created, open your app details page and copy the **Key** and **Secret**.
+6. In WordPress, go to **Settings -> Flickerer** and paste those values into **API Key** and **API Secret**.
+
+Tip: you can see all your Flickr apps later at https://www.flickr.com/services/apps/by/me
+
 ## Features
 
 - Automatically uploads to Flickr when a post transitions from non-published to published.
