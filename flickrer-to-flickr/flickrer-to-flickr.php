@@ -18,6 +18,7 @@ class Flickrer_To_Flickr {
     const META_LAST_UPLOAD_TIME = '_flickrer_last_flickr_upload_gmt';
     const TRANSIENT_REQUEST_TOKEN = 'flickrer_flickr_request_token_';
     const TRANSIENT_REQUEST_TOKEN_BY_TOKEN = 'flickrer_flickr_request_token_by_token_';
+    const AUTO_SEND_DELAY_SECONDS = 90;
 
     public function __construct() {
         add_action('admin_menu', array($this, 'register_settings_page'));
@@ -27,7 +28,8 @@ class Flickrer_To_Flickr {
         add_action('admin_post_flickrer_send_to_flickr', array($this, 'handle_manual_send'));
         add_action('admin_notices', array($this, 'render_admin_notice'));
 
-        add_action('transition_post_status', array($this, 'handle_status_transition'), 10, 3);
+        add_action('publish_post', array($this, 'handle_publish_post'), 10, 3);
+        add_action('flickrer_process_auto_send', array($this, 'process_auto_send'), 10, 1);
 
         add_action('admin_post_flickrer_flickr_connect', array($this, 'handle_flickr_connect'));
         add_action('admin_post_flickrer_flickr_disconnect', array($this, 'handle_flickr_disconnect'));
@@ -287,12 +289,12 @@ class Flickrer_To_Flickr {
         exit;
     }
 
-    public function handle_status_transition($new_status, $old_status, $post) {
+    public function handle_publish_post($post_id, $post, $old_status) {
         if (!($post instanceof WP_Post)) {
             return;
         }
 
-        if ($post->post_type !== 'post') {
+        if ((int) $post->ID !== (int) $post_id || $post->post_type !== 'post') {
             return;
         }
 
@@ -300,9 +302,37 @@ class Flickrer_To_Flickr {
             return;
         }
 
-        if ($new_status === 'publish' && $old_status !== 'publish') {
-            $this->send_post_to_flickr($post->ID, false);
+        // Only send when transitioning into publish, not on publish updates.
+        if ($old_status === 'publish') {
+            return;
         }
+
+        // Queue a delayed verification instead of uploading immediately to avoid
+        // conflicts with plugins that mutate publish <-> future states in the same request.
+        if (!wp_next_scheduled('flickrer_process_auto_send', array((int) $post->ID))) {
+            wp_schedule_single_event(time() + self::AUTO_SEND_DELAY_SECONDS, 'flickrer_process_auto_send', array((int) $post->ID));
+        }
+    }
+
+    public function process_auto_send($post_id) {
+        $post_id = (int) $post_id;
+        $post = get_post($post_id);
+
+        if (!$post || !($post instanceof WP_Post) || $post->post_type !== 'post') {
+            return;
+        }
+
+        if ($post->post_status !== 'publish') {
+            return;
+        }
+
+        // Do not send while the effective publish time is still in the future.
+        $publish_ts = get_post_time('U', true, $post);
+        if ($publish_ts && $publish_ts > time()) {
+            return;
+        }
+
+        $this->send_post_to_flickr($post->ID, false);
     }
 
     public function handle_flickr_connect() {
