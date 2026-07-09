@@ -1,4 +1,4 @@
-# Flickrer To Flickr WordPress Plugin
+# Flickerer WordPress Plugin
 
 This repository contains a WordPress plugin that sends posts to Flickr.
 
@@ -14,9 +14,9 @@ This repository contains a WordPress plugin that sends posts to Flickr.
 
 ## Install
 
-1. Copy the `flickrer-to-flickr` folder into `wp-content/plugins/`.
-2. Activate **Flickrer To Flickr** in WordPress.
-3. Go to **Settings -> Flickrer to Flickr**.
+1. Copy the `flickerer` folder into `wp-content/plugins/`.
+2. Activate **Flickerer** in WordPress.
+3. Go to **Settings -> Flickerer**.
 4. Enter your Flickr API Key and API Secret.
 5. Click **Connect Flickr Account** and complete authorization.
 

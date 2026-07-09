@@ -1,9 +1,9 @@
 <?php
 /**
- * Plugin Name: Flickrer To Flickr
+ * Plugin Name: Flickerer
  * Description: Sends WordPress posts to Flickr using the first post image, stripped content as caption, and EXIF-based image tags.
  * Version: 0.1.0
- * Author: Flickrer
+ * Author: Flickerer
  * License: GPL-2.0-or-later
  */
 
@@ -39,8 +39,8 @@ class Flickrer_To_Flickr {
 
     public function register_settings_page() {
         add_options_page(
-            'Flickrer to Flickr',
-            'Flickrer to Flickr',
+            'Flickerer',
+            'Flickerer',
             'manage_options',
             'flickrer-to-flickr',
             array($this, 'render_settings_page')
@@ -173,7 +173,7 @@ class Flickrer_To_Flickr {
         $has_access = !empty($settings['oauth_token']) && !empty($settings['oauth_token_secret']);
         ?>
         <div class="wrap">
-            <h1>Flickrer to Flickr</h1>
+            <h1>Flickerer</h1>
             <form action="options.php" method="post">
                 <?php
                 settings_fields('flickrer_to_flickr_group');
@@ -236,7 +236,7 @@ class Flickrer_To_Flickr {
 
         if (!empty($missing)) {
             echo '<p><strong>Setup required:</strong> Complete Flickr settings before sending.</p>';
-            echo '<p><a href="' . esc_url(admin_url('options-general.php?page=flickrer-to-flickr')) . '">Open Flickrer to Flickr settings</a></p>';
+            echo '<p><a href="' . esc_url(admin_url('options-general.php?page=flickrer-to-flickr')) . '">Open Flickerer settings</a></p>';
         }
 
         if (!empty($last_id)) {
@@ -545,7 +545,7 @@ class Flickrer_To_Flickr {
 
             $settings_url = admin_url('options-general.php?page=flickrer-to-flickr');
             $message = sprintf(
-                'Flickr is not fully configured. Missing: %1$s. Complete setup in Settings -> Flickrer to Flickr: %2$s',
+                'Flickr is not fully configured. Missing: %1$s. Complete setup in Settings -> Flickerer: %2$s',
                 implode(', ', $missing_labels),
                 $settings_url
             );
@@ -599,7 +599,7 @@ class Flickrer_To_Flickr {
                 return $upload_result;
             }
 
-            error_log('Flickrer to Flickr upload failed for post ' . $post_id . ': ' . $upload_result->get_error_message());
+            error_log('Flickerer upload failed for post ' . $post_id . ': ' . $upload_result->get_error_message());
             return $upload_result;
         }
 
