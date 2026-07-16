@@ -28,7 +28,7 @@ class Flickrer_To_Flickr {
         add_action('admin_post_flickrer_send_to_flickr', array($this, 'handle_manual_send'));
         add_action('admin_notices', array($this, 'render_admin_notice'));
 
-        add_action('publish_post', array($this, 'handle_publish_post'), 10, 3);
+        add_action('transition_post_status', array($this, 'handle_publish_post'), 10, 3);
         add_action('flickrer_process_auto_send', array($this, 'process_auto_send'), 10, 1);
 
         add_action('admin_post_flickrer_flickr_connect', array($this, 'handle_flickr_connect'));
@@ -289,12 +289,12 @@ class Flickrer_To_Flickr {
         exit;
     }
 
-    public function handle_publish_post($post_id, $post, $old_status) {
+    public function handle_publish_post($new_status, $old_status, $post) {
         if (!($post instanceof WP_Post)) {
             return;
         }
 
-        if ((int) $post->ID !== (int) $post_id || $post->post_type !== 'post') {
+        if ($post->post_type !== 'post') {
             return;
         }
 
@@ -303,7 +303,7 @@ class Flickrer_To_Flickr {
         }
 
         // Only send when transitioning into publish, not on publish updates.
-        if ($old_status === 'publish') {
+        if ($new_status !== 'publish' || $old_status === 'publish') {
             return;
         }
 
