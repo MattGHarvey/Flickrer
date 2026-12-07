@@ -14,6 +14,8 @@ if (!defined('ABSPATH')) {
 class Flickrer_To_Flickr {
     const OPTION_KEY = 'flickrer_to_flickr_settings';
     const NONCE_ACTION_SEND = 'flickrer_send_to_flickr';
+    const NONCE_ACTION_MATCH = 'flickrer_match_flickr_photo';
+    const NONCE_ACTION_SET_PHOTO = 'flickrer_set_flickr_photo';
     const META_LAST_UPLOAD_ID = '_flickrer_last_flickr_photo_id';
     const META_LAST_UPLOAD_TIME = '_flickrer_last_flickr_upload_gmt';
     const TRANSIENT_REQUEST_TOKEN = 'flickrer_flickr_request_token_';
@@ -27,6 +29,10 @@ class Flickrer_To_Flickr {
         add_action('add_meta_boxes', array($this, 'add_flickr_metabox'));
         add_action('admin_post_flickrer_send_to_flickr', array($this, 'handle_manual_send'));
         add_action('admin_notices', array($this, 'render_admin_notice'));
+        add_action('admin_post_flickrer_match_flickr_photo', array($this, 'handle_match_flickr_photo'));
+        add_action('admin_post_flickrer_set_flickr_photo', array($this, 'handle_set_flickr_photo'));
+        add_action('template_redirect', array($this, 'disable_admin_post_cache'));
+        add_filter('the_content', array($this, 'render_frontend_flickr_controls'));
 
         add_action('transition_post_status', array($this, 'handle_publish_post'), 10, 3);
         add_action('flickrer_process_auto_send', array($this, 'process_auto_send'), 10, 1);
@@ -287,6 +293,318 @@ class Flickrer_To_Flickr {
 
         wp_safe_redirect($edit_link);
         exit;
+    }
+
+    public function disable_admin_post_cache() {
+        if (is_singular('post') && current_user_can('manage_options')) {
+            if (!defined('DONOTCACHEPAGE')) {
+                define('DONOTCACHEPAGE', true);
+            }
+            nocache_headers();
+        }
+    }
+
+    public function render_frontend_flickr_controls($content) {
+        if (!is_singular('post') || !in_the_loop() || !is_main_query() || !current_user_can('manage_options')) {
+            return $content;
+        }
+
+        $post_id = get_the_ID();
+        if (!current_user_can('edit_post', $post_id)) {
+            return $content;
+        }
+
+        $notice_key = 'flickrer_match_notice_' . get_current_user_id() . '_' . $post_id;
+        $notice = get_transient($notice_key);
+        $controls = '<div class="flickrer-admin-controls">';
+        if (is_string($notice) && $notice !== '') {
+            delete_transient($notice_key);
+            $controls .= '<p>' . esc_html($notice) . '</p>';
+        }
+
+        $controls .= '<div class="flickrer-primary-actions" style="display:flex;align-items:center;gap:1em;flex-wrap:wrap;margin:1em 0">';
+        $photo_id = get_post_meta($post_id, self::META_LAST_UPLOAD_ID, true);
+        if ($photo_id !== '') {
+            if (preg_match('/^\d+$/', (string) $photo_id)) {
+                $url = 'https://www.flickr.com/photo.gne?id=' . rawurlencode((string) $photo_id);
+                $preview = $this->get_flickr_preview_url((string) $photo_id);
+                if (is_wp_error($preview)) {
+                    $controls .= '<p style="margin:0"><a href="' . esc_url($url) . '">View photo on Flickr</a><br />';
+                    $controls .= '<small>Flickr preview unavailable: ' . esc_html($preview->get_error_message()) . '</small></p>';
+                } else {
+                    $controls .= '<style>.flickrer-preview-link{position:relative;display:inline-block}';
+                    $controls .= '.flickrer-preview{display:none;position:absolute;top:100%;left:0;z-index:9999;padding:5px;background:#fff;box-shadow:0 2px 8px #555}';
+                    $controls .= '.flickrer-preview img{display:block;width:auto;height:auto;max-width:min(320px,80vw);max-height:320px}';
+                    $controls .= '.flickrer-preview-link:hover .flickrer-preview,.flickrer-preview-link:focus .flickrer-preview{display:block}</style>';
+                    $controls .= '<p style="margin:0"><a class="flickrer-preview-link" href="' . esc_url($url) . '">View photo on Flickr';
+                    $controls .= '<span class="flickrer-preview"><img src="' . esc_url($preview) . '" alt="Flickr photo preview" /></span></a></p>';
+                }
+            } else {
+                $controls .= '<p style="margin:0">Stored Flickr photo ID is invalid.</p>';
+            }
+        } else {
+            $controls .= '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="margin:0">';
+            $controls .= '<input type="hidden" name="action" value="flickrer_match_flickr_photo" />';
+            $controls .= '<input type="hidden" name="post_id" value="' . (int) $post_id . '" />';
+            $controls .= wp_nonce_field(self::NONCE_ACTION_MATCH . '_' . $post_id, '_wpnonce', true, false);
+            $controls .= '<p style="margin:0"><button type="submit">Find matching Flickr photo</button></p></form>';
+        }
+
+        $navigation = '';
+        $previous_post = get_previous_post();
+        $next_post = get_next_post();
+        if ($previous_post && ($previous_url = get_permalink($previous_post))) {
+            $navigation .= '<a href="' . esc_url($previous_url) . '">Previous post</a>';
+        }
+        if ($next_post && ($next_url = get_permalink($next_post))) {
+            $navigation .= '<a href="' . esc_url($next_url) . '">Next post</a>';
+        }
+        if ($navigation !== '') {
+            $controls .= '<nav aria-label="Post navigation" style="display:flex;gap:1em;flex-wrap:wrap">' . $navigation . '</nav>';
+        }
+        $controls .= '</div>';
+
+        $controls .= '<details><summary>Set or change Flickr photo</summary>';
+        $controls .= '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+        $controls .= '<input type="hidden" name="action" value="flickrer_set_flickr_photo" />';
+        $controls .= '<input type="hidden" name="post_id" value="' . (int) $post_id . '" />';
+        $controls .= wp_nonce_field(self::NONCE_ACTION_SET_PHOTO . '_' . $post_id, '_wpnonce', true, false);
+        $controls .= '<p><label for="flickrer-photo-reference">Flickr photo ID or full photo URL</label><br />';
+        $controls .= '<input id="flickrer-photo-reference" name="photo_reference" type="text" required /><br />';
+        $controls .= '<small>Use a numeric ID or full flickr.com photo URL, not a flic.kr short link. Check the link after saving.</small></p>';
+        $controls .= '<p><button type="submit">Save Flickr photo</button></p></form></details>';
+
+        return $controls . '</div>' . $content;
+    }
+
+    private function get_flickr_preview_url($photo_id) {
+        $settings = $this->get_settings();
+        if ($this->get_missing_flickr_config($settings)) {
+            return new WP_Error('missing_credentials', 'Connect Flickr in Settings -> Flickerer to load previews.');
+        }
+        $cache_key = 'flickrer_preview_' . hash('sha256', $photo_id . '|' . $settings['api_key'] . '|' . $settings['oauth_token'] . '|' . $settings['oauth_token_secret']);
+        $cached = get_transient($cache_key);
+        if (is_string($cached) && $cached !== '') {
+            return $cached;
+        }
+
+        $response = $this->flickr_oauth_request(
+            'https://api.flickr.com/services/rest/',
+            'GET',
+            array(
+                'method' => 'flickr.photos.getSizes',
+                'photo_id' => $photo_id,
+                'format' => 'json',
+                'nojsoncallback' => 1,
+            ),
+            $settings['oauth_token'],
+            $settings['oauth_token_secret']
+        );
+        if (is_wp_error($response)) {
+            return $response;
+        }
+        $data = json_decode($response, true);
+        if (!is_array($data) || !isset($data['stat'])) {
+            return new WP_Error('flickr_preview_response', 'Flickr returned an invalid response.');
+        }
+        if ($data['stat'] !== 'ok') {
+            return new WP_Error('flickr_preview_error', isset($data['message']) && is_string($data['message']) ? $data['message'] : 'Flickr could not load this photo.');
+        }
+        if (!isset($data['sizes']['size']) || !is_array($data['sizes']['size'])) {
+            return new WP_Error('flickr_preview_response', 'Flickr did not return image sizes.');
+        }
+
+        foreach (array('Small 320', 'Small', 'Thumbnail', 'Large Square', 'Square') as $label) {
+            foreach ($data['sizes']['size'] as $size) {
+                if (!isset($size['label'], $size['source'], $size['media']) || $size['label'] !== $label || $size['media'] !== 'photo' || !is_string($size['source'])) {
+                    continue;
+                }
+                $source = wp_parse_url($size['source']);
+                if (!is_array($source) || !isset($source['scheme'], $source['host'])
+                    || !in_array(strtolower($source['scheme']), array('http', 'https'), true)
+                    || !preg_match('/(^|\.)staticflickr\.com$/i', $source['host'])) {
+                    continue;
+                }
+                $url = preg_replace('~^http://~i', 'https://', $size['source']);
+                set_transient($cache_key, $url, HOUR_IN_SECONDS);
+                return $url;
+            }
+        }
+        return new WP_Error('flickr_preview_missing', 'Flickr did not return a usable photo preview.');
+    }
+
+    public function handle_match_flickr_photo() {
+        $post = $this->get_frontend_action_post(self::NONCE_ACTION_MATCH);
+        $post_id = $post->ID;
+
+        if (get_post_meta($post_id, self::META_LAST_UPLOAD_ID, true) !== '') {
+            $message = 'This post is already associated with a Flickr photo.';
+        } else {
+            $result = $this->find_matching_flickr_photo($post);
+            if (is_wp_error($result)) {
+                $message = $result->get_error_message();
+            } elseif (!add_post_meta($post_id, self::META_LAST_UPLOAD_ID, $result, true)) {
+                $message = 'The Flickr association could not be saved or already exists. Reload the page and try again.';
+            } else {
+                $message = 'Matched this post to a Flickr photo.';
+            }
+        }
+
+        $this->finish_frontend_action($post_id, $message);
+    }
+
+    public function handle_set_flickr_photo() {
+        $post = $this->get_frontend_action_post(self::NONCE_ACTION_SET_PHOTO);
+        $reference = isset($_POST['photo_reference']) && is_string($_POST['photo_reference'])
+            ? trim(wp_unslash($_POST['photo_reference'])) : '';
+        $photo_id = $this->parse_flickr_photo_reference($reference);
+
+        if ($photo_id === '') {
+            $message = 'Enter a Flickr photo ID or full Flickr photo URL.';
+        } else {
+            $saved = update_post_meta($post->ID, self::META_LAST_UPLOAD_ID, $photo_id);
+            if ($saved === false && get_post_meta($post->ID, self::META_LAST_UPLOAD_ID, true) !== $photo_id) {
+                $message = 'The Flickr association could not be saved.';
+            } else {
+                $message = 'Flickr photo association saved.';
+            }
+        }
+
+        $this->finish_frontend_action($post->ID, $message);
+    }
+
+    private function parse_flickr_photo_reference($reference) {
+        if (strlen($reference) > 2048) {
+            return '';
+        }
+        if (preg_match('/^[1-9][0-9]*$/D', $reference)) {
+            return $reference;
+        }
+        $url = wp_parse_url($reference);
+        if (!is_array($url) || !isset($url['scheme'], $url['host'], $url['path'])
+            || !in_array(strtolower($url['scheme']), array('http', 'https'), true)
+            || !in_array(strtolower($url['host']), array('flickr.com', 'www.flickr.com'), true)) {
+            return '';
+        }
+        if (preg_match('~^/photos/[^/]+/([1-9][0-9]*)(?:/|$)~D', $url['path'], $match)) {
+            return $match[1];
+        }
+        if ($url['path'] === '/photo.gne' && isset($url['query'])) {
+            parse_str($url['query'], $query);
+            if (isset($query['id']) && is_string($query['id']) && preg_match('/^[1-9][0-9]*$/D', $query['id'])) {
+                return $query['id'];
+            }
+        }
+        return '';
+    }
+
+    private function get_frontend_action_post($nonce_action) {
+        $post_id = isset($_POST['post_id']) ? absint(wp_unslash($_POST['post_id'])) : 0;
+        if (!$post_id || !current_user_can('manage_options') || !current_user_can('edit_post', $post_id)) {
+            wp_die('Insufficient permissions.');
+        }
+        check_admin_referer($nonce_action . '_' . $post_id);
+
+        $post = get_post($post_id);
+        if (!$post || $post->post_type !== 'post') {
+            wp_die('Only standard posts can be associated with Flickr.');
+        }
+        return $post;
+    }
+
+    private function finish_frontend_action($post_id, $message) {
+        set_transient('flickrer_match_notice_' . get_current_user_id() . '_' . $post_id, $message, 60);
+        $permalink = get_permalink($post_id);
+        wp_safe_redirect($permalink ? $permalink : admin_url('post.php?post=' . $post_id . '&action=edit'));
+        exit;
+    }
+
+    private function find_matching_flickr_photo($post) {
+        $settings = $this->get_settings();
+        if ($this->get_missing_flickr_config($settings)) {
+            return new WP_Error('missing_credentials', 'Connect Flickr in Settings -> Flickerer before searching.');
+        }
+        $title = $this->normalize_match_title($post->post_title);
+        if ($title === '') {
+            return new WP_Error('missing_title', 'A post title is required to match a Flickr photo.');
+        }
+        if (!function_exists('exif_read_data')) {
+            return new WP_Error('missing_exif', 'The PHP EXIF extension is required to match capture dates.');
+        }
+
+        $image = $this->resolve_first_image($post);
+        if (is_wp_error($image)) {
+            return $image;
+        }
+        $exif = @exif_read_data($image['path'], null, true);
+        if (!empty($image['temp']) && file_exists($image['path'])) {
+            @unlink($image['path']);
+        }
+        $date = isset($exif['EXIF']['DateTimeOriginal']) ? $exif['EXIF']['DateTimeOriginal'] : '';
+        $parsed = is_string($date) ? DateTimeImmutable::createFromFormat('!Y:m:d H:i:s', $date, new DateTimeZone('UTC')) : false;
+        if (!$parsed || $parsed->format('Y:m:d H:i:s') !== $date) {
+            return new WP_Error('missing_capture_date', 'The post image must have a valid EXIF DateTimeOriginal capture timestamp.');
+        }
+        $date = $parsed->format('Y-m-d H:i:s');
+
+        $matches = array();
+        $page = 1;
+        do {
+            $response = $this->flickr_oauth_request(
+                'https://api.flickr.com/services/rest/',
+                'GET',
+                array(
+                    'method' => 'flickr.people.getPhotos',
+                    'user_id' => 'me',
+                    'min_taken_date' => $date,
+                    'max_taken_date' => $date,
+                    'extras' => 'date_taken,media',
+                    'per_page' => 500,
+                    'page' => $page,
+                    'format' => 'json',
+                    'nojsoncallback' => 1,
+                ),
+                $settings['oauth_token'],
+                $settings['oauth_token_secret']
+            );
+            if (is_wp_error($response)) {
+                return $response;
+            }
+            $data = json_decode($response, true);
+            if (!is_array($data) || !isset($data['stat'])) {
+                return new WP_Error('flickr_response', 'Flickr returned an invalid response.');
+            }
+            if ($data['stat'] !== 'ok') {
+                return new WP_Error('flickr_error', 'Flickr search failed: ' . (isset($data['message']) ? $data['message'] : 'Unknown error.'));
+            }
+            if (!isset($data['photos']['pages'], $data['photos']['photo']) || !is_numeric($data['photos']['pages']) || !is_array($data['photos']['photo'])) {
+                return new WP_Error('flickr_response', 'Flickr returned an incomplete photo list.');
+            }
+            foreach ($data['photos']['photo'] as $photo) {
+                if (!isset($photo['id'], $photo['title'], $photo['datetaken'], $photo['datetakengranularity'], $photo['media']) || !preg_match('/^\d+$/', (string) $photo['id'])) {
+                    return new WP_Error('flickr_response', 'Flickr returned incomplete photo details.');
+                }
+                if ($photo['media'] === 'photo' && (string) $photo['datetakengranularity'] === '0'
+                    && (!isset($photo['datetakenunknown']) || (string) $photo['datetakenunknown'] === '0')
+                    && $photo['datetaken'] === $date && $this->normalize_match_title($photo['title']) === $title) {
+                    $matches[(string) $photo['id']] = true;
+                    if (count($matches) > 1) {
+                        return new WP_Error('ambiguous_match', 'More than one Flickr photo matches the title and capture time; no association was made.');
+                    }
+                }
+            }
+            $page++;
+        } while ($page <= (int) $data['photos']['pages']);
+
+        if (!$matches) {
+            return new WP_Error('no_match', 'No Flickr photo matched both the title and capture time.');
+        }
+        return (string) key($matches);
+    }
+
+    private function normalize_match_title($title) {
+        $title = html_entity_decode(wp_strip_all_tags($title), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        return mb_strtolower(trim(preg_replace('/\s+/u', ' ', $title)), 'UTF-8');
     }
 
     public function handle_publish_post($new_status, $old_status, $post) {
