@@ -16,21 +16,33 @@ class Flickrer_To_Flickr {
     const NONCE_ACTION_SEND = 'flickrer_send_to_flickr';
     const NONCE_ACTION_MATCH = 'flickrer_match_flickr_photo';
     const NONCE_ACTION_SET_PHOTO = 'flickrer_set_flickr_photo';
+    const NONCE_ACTION_CLEAR_PHOTO = 'flickrer_clear_flickr_photo';
+    const NONCE_ACTION_BULK_MATCH = 'flickrer_bulk_match';
+    const MATCHES_PER_PAGE_OPTION = 'flickrer_matches_per_page';
+    const MATCHES_PER_PAGE_DEFAULT = 20;
     const META_LAST_UPLOAD_ID = '_flickrer_last_flickr_photo_id';
     const META_LAST_UPLOAD_TIME = '_flickrer_last_flickr_upload_gmt';
     const TRANSIENT_REQUEST_TOKEN = 'flickrer_flickr_request_token_';
     const TRANSIENT_REQUEST_TOKEN_BY_TOKEN = 'flickrer_flickr_request_token_by_token_';
     const AUTO_SEND_DELAY_SECONDS = 90;
+    const AUTO_SEND_LOCK_TIMEOUT_SECONDS = 600;
+
+    private $matches_page_hook = '';
 
     public function __construct() {
         add_action('admin_menu', array($this, 'register_settings_page'));
         add_action('admin_init', array($this, 'register_settings'));
+        add_action('admin_enqueue_scripts', array($this, 'enqueue_matches_page_script'));
+        add_filter('set_screen_option_' . self::MATCHES_PER_PAGE_OPTION, array($this, 'validate_matches_per_page'), 10, 3);
 
         add_action('add_meta_boxes', array($this, 'add_flickr_metabox'));
         add_action('admin_post_flickrer_send_to_flickr', array($this, 'handle_manual_send'));
         add_action('admin_notices', array($this, 'render_admin_notice'));
         add_action('admin_post_flickrer_match_flickr_photo', array($this, 'handle_match_flickr_photo'));
         add_action('admin_post_flickrer_set_flickr_photo', array($this, 'handle_set_flickr_photo'));
+        add_action('admin_post_flickrer_clear_flickr_photo', array($this, 'handle_clear_flickr_photo'));
+        add_action('admin_footer', array($this, 'render_editor_clear_form'));
+        add_action('wp_ajax_flickrer_bulk_match', array($this, 'handle_bulk_match'));
         add_action('template_redirect', array($this, 'disable_admin_post_cache'));
         add_filter('the_content', array($this, 'render_frontend_flickr_controls'));
 
@@ -51,6 +63,166 @@ class Flickrer_To_Flickr {
             'flickrer-to-flickr',
             array($this, 'render_settings_page')
         );
+        $this->matches_page_hook = add_submenu_page(
+            'options-general.php',
+            'Flickr Photo Matches',
+            'Flickr Photo Matches',
+            'manage_options',
+            'flickrer-photo-matches',
+            array($this, 'render_matches_page')
+        );
+        if ($this->matches_page_hook) {
+            add_action('load-' . $this->matches_page_hook, array($this, 'register_matches_screen_options'));
+        }
+    }
+
+    public function register_matches_screen_options() {
+        add_screen_option('per_page', array(
+            'default' => self::MATCHES_PER_PAGE_DEFAULT,
+            'option' => self::MATCHES_PER_PAGE_OPTION,
+        ));
+    }
+
+    public function validate_matches_per_page($status, $option, $value) {
+        if (!is_scalar($value) || !preg_match('/^[0-9]+$/D', (string) $value)) {
+            return false;
+        }
+        $value = (int) $value;
+        return $value >= 1 && $value <= 999 ? $value : false;
+    }
+
+    public function enqueue_matches_page_script($hook) {
+        if ($hook !== $this->matches_page_hook || !current_user_can('manage_options')) {
+            return;
+        }
+        wp_enqueue_script('flickrer-matches', plugins_url('admin-matches.js', __FILE__), array(), '0.1.0', true);
+        wp_localize_script('flickrer-matches', 'FlickrerBulk', array(
+            'ajaxUrl' => admin_url('admin-ajax.php'),
+            'nonce' => wp_create_nonce(self::NONCE_ACTION_BULK_MATCH),
+        ));
+    }
+
+    public function render_matches_page() {
+        if (!current_user_can('manage_options')) {
+            wp_die('Insufficient permissions.');
+        }
+        $filter = isset($_GET['match_status']) && is_string($_GET['match_status']) ? wp_unslash($_GET['match_status']) : 'unmatched';
+        if (!in_array($filter, array('matched', 'unmatched'), true)) {
+            $filter = 'unmatched';
+        }
+        $page = isset($_GET['paged']) ? max(1, absint(wp_unslash($_GET['paged']))) : 1;
+        $per_page = (int) get_user_option(self::MATCHES_PER_PAGE_OPTION);
+        if ($per_page < 1) {
+            $per_page = self::MATCHES_PER_PAGE_DEFAULT;
+        }
+        $per_page = max(1, (int) apply_filters(self::MATCHES_PER_PAGE_OPTION, $per_page));
+        $meta_query = $filter === 'matched'
+            ? array(array('key' => self::META_LAST_UPLOAD_ID, 'value' => '', 'compare' => '!='))
+            : array(
+                'relation' => 'OR',
+                array('key' => self::META_LAST_UPLOAD_ID, 'compare' => 'NOT EXISTS'),
+                array('key' => self::META_LAST_UPLOAD_ID, 'value' => '', 'compare' => '='),
+            );
+        $query = new WP_Query(array(
+            'post_type' => 'post',
+            'post_status' => 'publish',
+            'posts_per_page' => $per_page,
+            'paged' => $page,
+            'meta_query' => $meta_query,
+        ));
+        $base_url = add_query_arg('page', 'flickrer-photo-matches', admin_url('options-general.php'));
+        echo '<div class="wrap"><h1>Flickr Photo Matches</h1>';
+        echo '<p>Published posts are shown by association status. Posts without a usable image cannot be matched.</p>';
+        echo '<p>';
+        foreach (array('unmatched' => 'Unmatched', 'matched' => 'Matched') as $value => $label) {
+            $url = add_query_arg('match_status', $value, $base_url);
+            echo '<a href="' . esc_url($url) . '"' . ($filter === $value ? ' aria-current="page"' : '') . '>' . esc_html($label) . '</a> ';
+        }
+        echo '</p><p><button type="button" class="button button-primary" id="flickrer-bulk-match" disabled>Match selected posts</button> ';
+        echo '<span id="flickrer-bulk-summary" role="status" aria-live="polite"></span></p>';
+        echo '<noscript><p>JavaScript is required for bulk matching.</p></noscript>';
+        echo '<table class="widefat striped"><thead><tr>';
+        echo '<th scope="col"><input type="checkbox" id="flickrer-select-all" aria-label="Select all unmatched posts on this page" /></th>';
+        echo '<th scope="col">Photo</th><th scope="col">Post</th><th scope="col">Flickr association</th><th scope="col">Bulk result</th>';
+        echo '</tr></thead><tbody>';
+        $visible = 0;
+        foreach ($query->posts as $post) {
+            if (!current_user_can('edit_post', $post->ID)) {
+                continue;
+            }
+            $visible++;
+            $photo_id = get_post_meta($post->ID, self::META_LAST_UPLOAD_ID, true);
+            $image_url = $this->get_post_image_preview_url($post);
+            echo '<tr data-post-id="' . (int) $post->ID . '"><td>';
+            if ($photo_id === '') {
+                echo '<input type="checkbox" class="flickrer-select-post" value="' . (int) $post->ID . '" aria-label="' . esc_attr('Select ' . $post->post_title) . '" />';
+            }
+            echo '</td><td>';
+            if ($image_url) {
+                echo '<img src="' . esc_url($image_url) . '" alt="" loading="lazy" style="max-width:90px;max-height:90px;width:auto;height:auto" />';
+            } else {
+                echo 'No image';
+            }
+            echo '</td><td>';
+            $post_url = get_permalink($post);
+            if ($post_url) {
+                echo '<a href="' . esc_url($post_url) . '">' . esc_html($post->post_title) . '</a>';
+            } else {
+                echo esc_html($post->post_title);
+            }
+            echo '</td><td class="flickrer-association">';
+            if ($photo_id !== '' && preg_match('/^\d+$/', (string) $photo_id)) {
+                echo '<a href="' . esc_url('https://www.flickr.com/photo.gne?id=' . rawurlencode((string) $photo_id)) . '">View photo on Flickr</a>';
+            } elseif ($photo_id !== '') {
+                echo 'Invalid Flickr photo ID';
+            } else {
+                echo 'Unmatched';
+            }
+            echo '</td><td class="flickrer-bulk-result" aria-live="polite"></td></tr>';
+        }
+        if (!$visible) {
+            echo '<tr><td colspan="5">No editable posts found on this page.</td></tr>';
+        }
+        echo '</tbody></table>';
+        $pagination = paginate_links(array(
+            'base' => $base_url . '&match_status=' . $filter . '&paged=%#%',
+            'format' => '',
+            'current' => $page,
+            'total' => $query->max_num_pages,
+        ));
+        if ($pagination) {
+            echo '<p>' . wp_kses_post($pagination) . '</p>';
+        }
+        echo '</div>';
+    }
+
+    private function get_post_image_preview_url($post) {
+        $src = $this->get_first_image_src($post);
+        if ($src !== '') {
+            $attachment_id = attachment_url_to_postid($src);
+            $thumbnail = $attachment_id ? wp_get_attachment_image_url($attachment_id, 'thumbnail') : false;
+            return $thumbnail ? $thumbnail : $src;
+        }
+        return get_the_post_thumbnail_url($post->ID, 'thumbnail');
+    }
+
+    public function handle_bulk_match() {
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(array('message' => 'Insufficient permissions.'), 403);
+        }
+        if (!check_ajax_referer(self::NONCE_ACTION_BULK_MATCH, 'nonce', false)) {
+            wp_send_json_error(array('message' => 'The request expired. Reload the page and try again.'), 403);
+        }
+        $post_id = isset($_POST['post_id']) ? absint(wp_unslash($_POST['post_id'])) : 0;
+        $post = $post_id ? get_post($post_id) : null;
+        if (!$post || $post->post_type !== 'post' || $post->post_status !== 'publish' || !current_user_can('edit_post', $post_id)) {
+            wp_send_json_error(array('message' => 'Only editable published posts can be matched.'), 403);
+        }
+        $result = $this->match_unassociated_post($post);
+        if (is_wp_error($result)) {
+            wp_send_json_error(array('message' => $result->get_error_message()), 400);
+        }
+        wp_send_json_success(array('photo_id' => $result, 'message' => 'Matched.'));
     }
 
     public function register_settings() {
@@ -259,6 +431,27 @@ class Flickrer_To_Flickr {
         wp_nonce_field(self::NONCE_ACTION_SEND . '_' . (int) $post->ID);
         echo '<p><button type="submit" class="button button-primary">Send to Flickr</button></p>';
         echo '</form>';
+
+        if ($last_id !== '' && current_user_can('manage_options')) {
+            echo '<p><button type="submit" class="button" form="flickrer-editor-clear-form">Clear Flickr photo ID</button></p>';
+        }
+    }
+
+    public function render_editor_clear_form() {
+        global $post;
+        $screen = get_current_screen();
+        if (!$screen || $screen->base !== 'post' || !$post || $post->post_type !== 'post'
+            || !current_user_can('manage_options') || !current_user_can('edit_post', $post->ID)
+            || get_post_meta($post->ID, self::META_LAST_UPLOAD_ID, true) === '') {
+            return;
+        }
+
+        echo '<form id="flickrer-editor-clear-form" method="post" action="' . esc_url(admin_url('admin-post.php')) . '">';
+        echo '<input type="hidden" name="action" value="flickrer_clear_flickr_photo" />';
+        echo '<input type="hidden" name="post_id" value="' . (int) $post->ID . '" />';
+        echo '<input type="hidden" name="return_to" value="editor" />';
+        wp_nonce_field(self::NONCE_ACTION_CLEAR_PHOTO . '_' . $post->ID);
+        echo '</form>';
     }
 
     public function handle_manual_send() {
@@ -342,6 +535,11 @@ class Flickrer_To_Flickr {
             } else {
                 $controls .= '<p style="margin:0">Stored Flickr photo ID is invalid.</p>';
             }
+            $controls .= '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="margin:0">';
+            $controls .= '<input type="hidden" name="action" value="flickrer_clear_flickr_photo" />';
+            $controls .= '<input type="hidden" name="post_id" value="' . (int) $post_id . '" />';
+            $controls .= wp_nonce_field(self::NONCE_ACTION_CLEAR_PHOTO . '_' . $post_id, '_wpnonce', true, false);
+            $controls .= '<button type="submit">Clear Flickr photo ID</button></form>';
         } else {
             $controls .= '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" style="margin:0">';
             $controls .= '<input type="hidden" name="action" value="flickrer_match_flickr_photo" />';
@@ -437,20 +635,24 @@ class Flickrer_To_Flickr {
         $post = $this->get_frontend_action_post(self::NONCE_ACTION_MATCH);
         $post_id = $post->ID;
 
-        if (get_post_meta($post_id, self::META_LAST_UPLOAD_ID, true) !== '') {
-            $message = 'This post is already associated with a Flickr photo.';
-        } else {
-            $result = $this->find_matching_flickr_photo($post);
-            if (is_wp_error($result)) {
-                $message = $result->get_error_message();
-            } elseif (!add_post_meta($post_id, self::META_LAST_UPLOAD_ID, $result, true)) {
-                $message = 'The Flickr association could not be saved or already exists. Reload the page and try again.';
-            } else {
-                $message = 'Matched this post to a Flickr photo.';
-            }
-        }
+        $result = $this->match_unassociated_post($post);
+        $message = is_wp_error($result) ? $result->get_error_message() : 'Matched this post to a Flickr photo.';
 
         $this->finish_frontend_action($post_id, $message);
+    }
+
+    private function match_unassociated_post($post) {
+        if (get_post_meta($post->ID, self::META_LAST_UPLOAD_ID, true) !== '') {
+            return new WP_Error('already_associated', 'This post is already associated with a Flickr photo.');
+        }
+        $result = $this->find_matching_flickr_photo($post);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+        if (!add_post_meta($post->ID, self::META_LAST_UPLOAD_ID, $result, true)) {
+            return new WP_Error('association_not_saved', 'The Flickr association could not be saved or already exists. Reload the page and try again.');
+        }
+        return $result;
     }
 
     public function handle_set_flickr_photo() {
@@ -468,6 +670,27 @@ class Flickrer_To_Flickr {
             } else {
                 $message = 'Flickr photo association saved.';
             }
+        }
+
+        $this->finish_frontend_action($post->ID, $message);
+    }
+
+    public function handle_clear_flickr_photo() {
+        $post = $this->get_frontend_action_post(self::NONCE_ACTION_CLEAR_PHOTO);
+        $deleted = delete_post_meta($post->ID, self::META_LAST_UPLOAD_ID);
+        if (!$deleted && metadata_exists('post', $post->ID, self::META_LAST_UPLOAD_ID)) {
+            $message = 'The Flickr association could not be cleared.';
+            $type = 'error';
+        } else {
+            $message = 'Flickr photo association cleared.';
+            $type = 'success';
+        }
+
+        if (isset($_POST['return_to']) && $_POST['return_to'] === 'editor') {
+            $this->set_admin_notice($type, $message);
+            $edit_link = get_edit_post_link($post->ID, 'url');
+            wp_safe_redirect($edit_link ? $edit_link : admin_url('post.php?post=' . $post->ID . '&action=edit'));
+            exit;
         }
 
         $this->finish_frontend_action($post->ID, $message);
@@ -604,6 +827,7 @@ class Flickrer_To_Flickr {
 
     private function normalize_match_title($title) {
         $title = html_entity_decode(wp_strip_all_tags($title), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $title = str_replace(array("\u{2018}", "\u{2019}", "\u{02BC}", "\u{FF07}"), "'", $title);
         return mb_strtolower(trim(preg_replace('/\s+/u', ' ', $title)), 'UTF-8');
     }
 
@@ -650,7 +874,96 @@ class Flickrer_To_Flickr {
             return;
         }
 
-        $this->send_post_to_flickr($post->ID, false);
+        if ($this->has_upload_record($post->ID)) {
+            error_log('Flickerer skipped scheduled upload for post ' . $post->ID . ': an upload is already recorded.');
+            return;
+        }
+
+        $lock_value = $this->acquire_auto_send_lock($post->ID);
+        if ($lock_value === false) {
+            error_log('Flickerer skipped scheduled upload for post ' . $post->ID . ': another scheduled upload is in progress.');
+            return;
+        }
+
+        try {
+            $post = get_post($post_id);
+            if (!$post || !($post instanceof WP_Post) || $post->post_type !== 'post' || $post->post_status !== 'publish') {
+                return;
+            }
+
+            $publish_ts = get_post_time('U', true, $post);
+            if ($publish_ts && $publish_ts > time()) {
+                return;
+            }
+
+            if ($this->has_upload_record($post->ID)) {
+                error_log('Flickerer skipped scheduled upload for post ' . $post->ID . ': an upload is already recorded.');
+                return;
+            }
+
+            $this->send_post_to_flickr($post->ID, false);
+        } finally {
+            if (!$this->release_auto_send_lock($post_id, $lock_value)) {
+                error_log('Flickerer could not release the scheduled upload lock for post ' . $post_id . '.');
+            }
+        }
+    }
+
+    private function has_upload_record($post_id) {
+        return get_post_meta($post_id, self::META_LAST_UPLOAD_ID, true) !== ''
+            || get_post_meta($post_id, self::META_LAST_UPLOAD_TIME, true) !== '';
+    }
+
+    private function acquire_auto_send_lock($post_id) {
+        global $wpdb;
+
+        $option_name = '_flickrer_auto_send_lock_' . (int) $post_id;
+        $lock_value = time() . ':' . wp_generate_password(20, false, false);
+        if (add_option($option_name, $lock_value, '', false)) {
+            return $lock_value;
+        }
+
+        $existing = get_option($option_name, false);
+        if (!is_string($existing)
+            || !preg_match('/^(\d+):[a-zA-Z0-9]+$/', $existing, $matches)
+            || (int) $matches[1] > time() - self::AUTO_SEND_LOCK_TIMEOUT_SECONDS) {
+            return false;
+        }
+
+        $deleted = $wpdb->delete(
+            $wpdb->options,
+            array('option_name' => $option_name, 'option_value' => $existing),
+            array('%s', '%s')
+        );
+        if ($deleted !== 1) {
+            return false;
+        }
+
+        wp_cache_delete($option_name, 'options');
+        wp_cache_delete('alloptions', 'options');
+
+        return add_option($option_name, $lock_value, '', false) ? $lock_value : false;
+    }
+
+    private function release_auto_send_lock($post_id, $lock_value) {
+        global $wpdb;
+
+        $deleted = $wpdb->delete(
+            $wpdb->options,
+            array(
+                'option_name' => '_flickrer_auto_send_lock_' . (int) $post_id,
+                'option_value' => $lock_value,
+            ),
+            array('%s', '%s')
+        );
+        if ($deleted === false) {
+            return false;
+        }
+        if ($deleted) {
+            wp_cache_delete('_flickrer_auto_send_lock_' . (int) $post_id, 'options');
+            wp_cache_delete('alloptions', 'options');
+        }
+        return true;
     }
 
     public function handle_flickr_connect() {
@@ -933,11 +1246,16 @@ class Flickrer_To_Flickr {
         return mb_substr($content, 0, 5000);
     }
 
-    private function resolve_first_image($post) {
-        $content = $post->post_content;
+    private function get_first_image_src($post) {
+        if (preg_match('/<img[^>]+src=["\']([^"\']+)["\']/i', $post->post_content, $m)) {
+            return $m[1];
+        }
+        return '';
+    }
 
-        if (preg_match('/<img[^>]+src=["\']([^"\']+)["\']/i', $content, $m)) {
-            $src = $m[1];
+    private function resolve_first_image($post) {
+        $src = $this->get_first_image_src($post);
+        if ($src !== '') {
             $resolved = $this->resolve_image_src_to_path($src);
             if (!is_wp_error($resolved)) {
                 return $resolved;
